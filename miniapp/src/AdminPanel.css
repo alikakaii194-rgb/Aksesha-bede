@@ -15,6 +15,7 @@
 .admin-plan,
 .admin-plan > div,
 .admin-user,
+.admin-ticket,
 .admin-search > div {
   display: flex;
 }
@@ -70,7 +71,7 @@
 
 .admin-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 7px;
   margin-bottom: 18px;
   padding: 6px;
@@ -270,6 +271,148 @@
   cursor: not-allowed;
 }
 
+.admin-form {
+  display: grid;
+  gap: 12px;
+}
+
+.admin-form label {
+  display: grid;
+  gap: 7px;
+  color: #d8c9dd;
+  font-size: 0.84rem;
+}
+
+.admin-form input,
+.admin-form textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 13px;
+  outline: none;
+  color: #fff;
+  background: #180f1e;
+  font: inherit;
+}
+
+.admin-form textarea {
+  min-height: 84px;
+  resize: vertical;
+}
+
+.admin-form input:focus,
+.admin-form textarea:focus {
+  border-color: #c261c9;
+}
+
+.admin-primary-button,
+.admin-secondary-button {
+  min-height: 42px;
+  padding: 9px 13px;
+  border: 0;
+  border-radius: 13px;
+  color: #fff;
+  background: linear-gradient(120deg, #a337a3, #7148a9);
+  font: inherit;
+  cursor: pointer;
+}
+
+.admin-secondary-button {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f1d7ec;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.admin-primary-button:disabled,
+.admin-secondary-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.admin-support-layout {
+  display: grid;
+  gap: 12px;
+}
+
+.admin-ticket-list {
+  display: grid;
+  gap: 8px;
+}
+
+.admin-ticket {
+  width: 100%;
+  flex-direction: column;
+  gap: 5px;
+  align-items: flex-start;
+  padding: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 14px;
+  color: #f8edf7;
+  background: rgba(255, 255, 255, 0.025);
+  text-align: right;
+  font: inherit;
+  cursor: pointer;
+}
+
+.admin-ticket.is-selected {
+  border-color: rgba(220, 121, 220, 0.6);
+  background: rgba(157, 75, 163, 0.16);
+}
+
+.admin-ticket span,
+.admin-ticket small,
+.admin-thread-heading span {
+  color: #bdafc2;
+  font-size: 0.78rem;
+}
+
+.admin-thread-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.admin-thread-heading h2 {
+  margin-bottom: 4px;
+}
+
+.admin-thread-messages {
+  display: grid;
+  gap: 8px;
+  max-height: 55vh;
+  overflow: auto;
+  padding-block: 4px;
+}
+
+.admin-chat-message {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  padding: 11px;
+  border-radius: 14px 14px 14px 4px;
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 0.84rem;
+}
+
+.admin-chat-message.is-admin {
+  justify-self: start;
+  border-radius: 14px 14px 4px 14px;
+  background: rgba(145, 75, 158, 0.19);
+}
+
+.admin-chat-message p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.admin-chat-message small,
+.admin-chat-message time {
+  color: #b7a9bd;
+  font-size: 0.72rem;
+}
+
 .admin-user {
   gap: 8px;
   margin-top: 16px;
@@ -289,6 +432,10 @@
     flex-direction: column;
     gap: 3px;
     font-size: 0.68rem;
+  }
+
+  .admin-support-layout {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .admin-stat {

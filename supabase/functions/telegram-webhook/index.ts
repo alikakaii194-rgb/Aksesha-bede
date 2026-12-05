@@ -29,6 +29,7 @@ type TelegramMessage = {
   text?: string;
   caption?: string;
   photo?: Array<{ file_id: string }>;
+  document?: { file_id: string; file_name?: string };
 };
 type TelegramCallbackQuery = {
   id: string;
@@ -64,7 +65,10 @@ type OrderResult = {
   order_id?: string;
   order_number?: number;
   plan_title?: string;
+  list_price_toman?: number;
   amount_toman?: number;
+  points_used?: number;
+  point_discount_toman?: number;
   order_status?: string;
 };
 type PaymentSettings = {
@@ -125,6 +129,7 @@ function parseTelegramMessage(value: unknown): TelegramMessage | null {
         : [];
     })
     : [];
+  const document = asRecord(record.document);
   const from = parseTelegramUser(record.from);
 
   return {
@@ -137,6 +142,16 @@ function parseTelegramMessage(value: unknown): TelegramMessage | null {
     ...(typeof record.text === "string" ? { text: record.text } : {}),
     ...(typeof record.caption === "string" ? { caption: record.caption } : {}),
     ...(photos.length > 0 ? { photo: photos } : {}),
+    ...(typeof document?.file_id === "string"
+      ? {
+        document: {
+          file_id: document.file_id,
+          ...(typeof document.file_name === "string"
+            ? { file_name: document.file_name }
+            : {}),
+        },
+      }
+      : {}),
   };
 }
 
@@ -242,8 +257,17 @@ function parseOrderResult(value: unknown): OrderResult | null {
     ...(typeof record.plan_title === "string"
       ? { plan_title: record.plan_title }
       : {}),
+    ...(typeof record.list_price_toman === "number"
+      ? { list_price_toman: record.list_price_toman }
+      : {}),
     ...(typeof record.amount_toman === "number"
       ? { amount_toman: record.amount_toman }
+      : {}),
+    ...(typeof record.points_used === "number"
+      ? { points_used: record.points_used }
+      : {}),
+    ...(typeof record.point_discount_toman === "number"
+      ? { point_discount_toman: record.point_discount_toman }
       : {}),
     ...(typeof record.order_status === "string"
       ? { order_status: record.order_status }
@@ -318,6 +342,8 @@ function mainMenuKeyboard(): InlineKeyboard {
       [{ text: "🖼 درخواست ویرایش تک‌عکس", callback_data: "edit:start" }],
       [{ text: "📦 سفارش‌های من", callback_data: "shop:orders" }],
       [{ text: "🤝 دعوت دوستان", callback_data: "shop:invite" }],
+      [{ text: "⭐ امتیازهای من", callback_data: "shop:points" }],
+      [{ text: "🎧 پشتیبانی", callback_data: "shop:support" }],
       [{ text: "📖 راهنمای فعال‌سازی", callback_data: "shop:guide" }],
     ],
   };
@@ -333,6 +359,16 @@ async function ensureTelegramUser(
   context: SupabaseContext,
   user: TelegramUser,
 ): Promise<{ id: string; isBlocked: boolean }> {
+  const { data: existingUser, error: existingUserError } = await context.supabaseAdmin
+    .from("telegram_users")
+    .select("id")
+    .eq("telegram_id", user.id)
+    .maybeSingle();
+  if (existingUserError) {
+    console.error("Telegram user existence lookup failed:", existingUserError.message);
+    throw new Error("Telegram user registration failed.");
+  }
+
   const { data, error } = await context.supabaseAdmin
     .from("telegram_users")
     .upsert(
@@ -354,6 +390,22 @@ async function ensureTelegramUser(
       error?.message ?? "missing row",
     );
     throw new Error("Telegram user registration failed.");
+  }
+  if (data.is_blocked !== true) {
+    const { data: wallet, error: walletError } = await context.supabaseAdmin.rpc(
+      "ensure_telegram_points_wallet",
+      {
+        p_telegram_id: user.id,
+        p_award_welcome: !existingUser,
+      },
+    );
+    if (walletError || asRecord(wallet)?.status !== "ok") {
+      console.error(
+        "Telegram points wallet initialization failed:",
+        walletError?.message ?? "unexpected wallet result",
+      );
+      throw new Error("Telegram points wallet initialization failed.");
+    }
   }
   return { id: data.id, isBlocked: data.is_blocked === true };
 }
@@ -433,6 +485,7 @@ async function showPlanDetails(
   context: SupabaseContext,
   botToken: string,
   chatId: number,
+  userId: string,
   planKey: string,
 ): Promise<void> {
   if (!/^[a-z0-9_]{2,40}$/.test(planKey)) {
@@ -456,6 +509,22 @@ async function showPlanDetails(
     return;
   }
 
+  const points = await loadPointsBalance(context, userId);
+  const redeemablePoints = Math.min(
+    points.available,
+    Math.ceil(plan.price_toman / 5000),
+  );
+  const pointDiscount = Math.min(redeemablePoints * 5000, plan.price_toman);
+  const pointsSummary = points.available > 0
+    ? `\nامتیاز قابل استفاده: <b>${points.available.toLocaleString("fa-IR")}</b> · ارزش هر امتیاز ${formatToman(5000)}`
+    : "";
+  const pointsOption = redeemablePoints > 0
+    ? [{
+      text: `استفاده از ${redeemablePoints.toLocaleString("fa-IR")} امتیاز · تخفیف ${formatToman(pointDiscount)}`,
+      callback_data: `shop:buy_points:${plan.plan_key}`,
+    }]
+    : null;
+
   await sendMessage(
     botToken,
     chatId,
@@ -465,11 +534,12 @@ async function showPlanDetails(
       formatToman(plan.price_toman)
     }</b>\n\n${
       escapeHtml(plan.description)
-    }\n\nپس از پرداخت، رسید به‌صورت خصوصی برای بررسی ارسال می‌شود.`,
+    }${pointsSummary}\n\nپس از پرداخت، رسید به‌صورت خصوصی برای بررسی ارسال می‌شود.`,
     {
       inline_keyboard: [
+        ...(pointsOption ? [pointsOption] : []),
         [{
-          text: "تأیید و ادامهٔ خرید",
+          text: pointsOption ? "ادامه بدون مصرف امتیاز" : "تأیید و ادامهٔ خرید",
           callback_data: `shop:buy:${plan.plan_key}`,
         }],
         [{ text: "بازگشت به پلن‌ها", callback_data: "shop:plans" }],
@@ -584,16 +654,25 @@ async function sendOrderPaymentInstructions(
       ? `👤 به نام: <b>${escapeHtml(paymentSettings.card_holder)}</b>`
       : null,
     "",
+    order.point_discount_toman && order.points_used
+      ? `⭐ تخفیف امتیازی: ${order.points_used.toLocaleString("fa-IR")} امتیاز · <b>${formatToman(order.point_discount_toman)}</b>`
+      : null,
     `💰 مبلغ قابل پرداخت:\n<b>${formatToman(order.amount_toman)}</b>`,
   ].filter((line): line is string => line !== null);
+  const listPrice = order.list_price_toman ??
+    order.amount_toman + (order.point_discount_toman ?? 0);
   await sendMessage(
     botToken,
     chatId,
     `🧾 <b>خلاصهٔ سفارش</b>\nشماره سفارش: <b>${
       order.order_number ?? "—"
     }</b>\nپلن: ${escapeHtml(order.plan_title ?? "اشتراک")}\nمبلغ: <b>${
-      formatToman(order.amount_toman)
-    }</b>\n\n${
+      formatToman(listPrice)
+    }</b>${
+      order.points_used && order.point_discount_toman
+        ? `\nامتیاز مصرفی پس از تأیید پرداخت: <b>${order.points_used.toLocaleString("fa-IR")}</b> · تخفیف ${formatToman(order.point_discount_toman)}`
+        : ""
+    }\nمبلغ نهایی: <b>${formatToman(order.amount_toman)}</b>\n\n${
       cardLines.join("\n")
     }\n\nبعد از واریز، شمارهٔ تراکنش را به‌صورت پیام یا تصویر رسید را همین‌جا بفرست. اطلاعات فقط برای بررسی همین سفارش استفاده می‌شود.`,
     {
@@ -617,6 +696,7 @@ async function startOrder(
   botToken: string,
   user: TelegramUser,
   planKey: string,
+  usePoints: boolean,
 ): Promise<void> {
   if (!/^[a-z0-9_]{2,40}$/.test(planKey)) {
     await sendMessage(
@@ -642,10 +722,11 @@ async function startOrder(
   }
 
   const { data, error } = await context.supabaseAdmin.rpc(
-    "create_telegram_order",
+    "create_telegram_order_with_points",
     {
       p_telegram_id: user.id,
       p_plan_key: planKey,
+      p_use_points: usePoints,
     },
   );
   if (error) {
@@ -679,6 +760,38 @@ async function startOrder(
     return;
   }
 
+  if (order.amount_toman === 0) {
+    if (
+      !order.order_id || !ORDER_ID_PATTERN.test(order.order_id) ||
+      typeof order.points_used !== "number" || order.points_used <= 0
+    ) {
+      throw new Error("Points-only order data is invalid.");
+    }
+    const { data: redemption, error: redemptionError } = await context.supabaseAdmin.rpc(
+      "redeem_telegram_points_order",
+      { p_telegram_id: user.id, p_order_id: order.order_id },
+    );
+    if (redemptionError) {
+      console.error("Points-only order redemption failed:", redemptionError.message);
+      throw new Error("Could not complete the points-only order.");
+    }
+    if (redemption !== "approved" && redemption !== "already_approved") {
+      await sendMessage(
+        botToken,
+        user.id,
+        "مصرف امتیاز برای این سفارش انجام نشد. موجودی امتیازها و وضعیت سفارش را بررسی کن.",
+        backHomeKeyboard(),
+      );
+      return;
+    }
+    const admins = await loadActiveAdmins(context);
+    if (admins.length === 0) {
+      throw new Error("No active admin is available to issue the subscription code.");
+    }
+    await deliverOrderCode(context, botToken, admins[0], order.order_id);
+    return;
+  }
+
   await sendOrderPaymentInstructions(context, botToken, user.id, order);
 }
 
@@ -709,7 +822,7 @@ async function showOrders(
   const { data: orders, error } = await context.supabaseAdmin
     .from("telegram_orders")
     .select(
-      "order_number,plan_title_snapshot,amount_toman,status,created_at",
+      "order_number,plan_title_snapshot,amount_toman,points_used,point_discount_toman,status,created_at",
     )
     .eq("telegram_user_id", profile.id)
     .order("created_at", { ascending: false })
@@ -740,15 +853,20 @@ async function showOrders(
       ? escapeHtml(order.plan_title_snapshot)
       : "اشتراک";
     const amount = typeof order.amount_toman === "number"
-      ? formatToman(order.amount_toman)
+      ? order.amount_toman === 0
+        ? "تکمیل با امتیاز"
+        : formatToman(order.amount_toman)
       : "—";
+    const points = typeof order.points_used === "number" && order.points_used > 0
+      ? ` · ${order.points_used.toLocaleString("fa-IR")} امتیاز مصرف‌شده`
+      : "";
     const status = typeof order.status === "string"
       ? orderStatusLabel(order.status)
       : "نامشخص";
     const date = typeof order.created_at === "string"
       ? new Date(order.created_at).toLocaleDateString("fa-IR")
       : "—";
-    return `• <b>#${orderNumber}</b> · ${planTitle}\n  ${amount} · ${status} · ${date}`;
+    return `• <b>#${orderNumber}</b> · ${planTitle}\n  ${amount}${points} · ${status} · ${date}`;
   }).filter((line): line is string => line !== null);
 
   await sendMessage(
@@ -793,6 +911,19 @@ async function showReferral(
     throw new Error("Could not load referral count.");
   }
 
+  const [points, { data: loyaltyRules, error: rulesError }] = await Promise.all([
+    loadPointsBalance(context, profile.id),
+    context.supabaseAdmin
+      .from("telegram_loyalty_rules")
+      .select("referral_signup_points")
+      .eq("singleton", true)
+      .single(),
+  ]);
+  if (rulesError) {
+    console.error("Referral reward rule lookup failed:", rulesError.message);
+    throw new Error("Could not load referral reward details.");
+  }
+
   const inviteLink = `https://t.me/Axseshbot?start=${profile.referral_code}`;
   const shareUrl = `https://t.me/share/url?url=${
     encodeURIComponent(inviteLink)
@@ -802,13 +933,497 @@ async function showReferral(
     user.id,
     `<b>لینک دعوت اختصاصی تو</b>\n\n<code>${inviteLink}</code>\n\nتعداد افرادی که با لینک تو وارد ربات شده‌اند: <b>${
       (count ?? 0).toLocaleString("fa-IR")
-    }</b>\n\nلینک را برای دوستانت بفرست. ثبت دعوت انجام می‌شود؛ امتیاز و پاداش دعوت هنوز فعال نشده است.`,
+    }</b>\nامتیاز قابل استفاده: <b>${
+      points.available.toLocaleString("fa-IR")
+    }</b>\n\nبا هر دعوت معتبر <b>${
+      Number(loyaltyRules.referral_signup_points).toLocaleString("fa-IR")
+    } امتیاز</b> می‌گیری؛ هر امتیاز <b>${formatToman(5000)}</b> اعتبار خرید است.`,
     {
       inline_keyboard: [
         [{ text: "اشتراک‌گذاری لینک", url: shareUrl }],
+        [{ text: "⭐ مشاهدهٔ امتیازها", callback_data: "shop:points" }],
         [{ text: "⌂ منوی اصلی", callback_data: "shop:home" }],
       ],
     },
+  );
+}
+
+const supportCategories: Record<string, string> = {
+  purchase: "خرید اشتراک",
+  payment: "پرداخت",
+  activation: "کد فعال‌سازی",
+  app: "اپلیکیشن",
+  points: "امتیازها",
+  other: "سایر موارد",
+};
+
+function supportTicketKeyboard(ticketId: string): InlineKeyboard {
+  return {
+    inline_keyboard: [
+      [{ text: "💬 مشاهدهٔ گفت‌وگو", callback_data: `support:ticket:${ticketId}` }],
+      [{ text: "بستن درخواست", callback_data: `support:close:${ticketId}` }],
+      [{ text: "⌂ منوی اصلی", callback_data: "shop:home" }],
+    ],
+  };
+}
+
+async function loadPointsBalance(
+  context: SupabaseContext,
+  userId: string,
+): Promise<{ balance: number; reserved: number; available: number }> {
+  const [{ data: wallet, error: walletError }, { data: orders, error: ordersError }] =
+    await Promise.all([
+      context.supabaseAdmin
+        .from("telegram_points_wallets")
+        .select("balance")
+        .eq("telegram_user_id", userId)
+        .maybeSingle(),
+      context.supabaseAdmin
+        .from("telegram_orders")
+        .select("points_used")
+        .eq("telegram_user_id", userId)
+        .in("status", ["awaiting_payment", "payment_submitted"]),
+    ]);
+  if (walletError || ordersError) {
+    console.error("Points balance lookup failed:", walletError?.message ?? ordersError?.message);
+    throw new Error("Could not load available points.");
+  }
+  const balance = Number(wallet?.balance ?? 0);
+  const reserved = (orders ?? []).reduce(
+    (total, order) => total + Number(order.points_used ?? 0),
+    0,
+  );
+  if (!Number.isSafeInteger(balance) || !Number.isSafeInteger(reserved)) {
+    throw new Error("Points balance returned an invalid value.");
+  }
+  return { balance, reserved, available: Math.max(balance - reserved, 0) };
+}
+
+async function showPoints(
+  context: SupabaseContext,
+  botToken: string,
+  user: TelegramUser,
+  userId: string,
+): Promise<void> {
+  const [{ data: wallet, error: walletError }, { data: transactions, error }] =
+    await Promise.all([
+      context.supabaseAdmin
+        .from("telegram_points_wallets")
+        .select("balance,lifetime_earned,lifetime_spent")
+        .eq("telegram_user_id", userId)
+        .maybeSingle(),
+      context.supabaseAdmin
+        .from("telegram_points_transactions")
+        .select("amount,description")
+        .eq("telegram_user_id", userId)
+        .order("created_at", { ascending: false })
+        .limit(5),
+    ]);
+  if (walletError || error) {
+    console.error("Points history lookup failed:", walletError?.message ?? error?.message);
+    throw new Error("Could not load points history.");
+  }
+  const { data: loyaltyRules, error: rulesError } = await context.supabaseAdmin
+    .from("telegram_loyalty_rules")
+    .select("referral_signup_points")
+    .eq("singleton", true)
+    .single();
+  if (rulesError) {
+    console.error("Referral reward rule lookup failed:", rulesError.message);
+    throw new Error("Could not load referral reward details.");
+  }
+  const { reserved, available } = await loadPointsBalance(context, userId);
+  const earned = Number(wallet?.lifetime_earned ?? 0);
+  const spent = Number(wallet?.lifetime_spent ?? 0);
+  const history = (transactions ?? []).map((entry) => {
+    const amount = Number(entry.amount);
+    return `• ${escapeHtml(String(entry.description))}: ${
+      amount > 0 ? "+" : ""
+    }${amount.toLocaleString("fa-IR")}`;
+  });
+  await sendMessage(
+    botToken,
+    user.id,
+    `<b>باشگاه امتیاز</b>\n\nامتیاز قابل استفاده: <b>${available.toLocaleString("fa-IR")}</b> · معادل ${formatToman(available * 5000)}\nامتیاز رزروشده برای سفارش باز: ${
+      reserved.toLocaleString("fa-IR")
+    }\nارزش هر امتیاز: ${formatToman(5000)}\nدریافتی: ${
+      earned.toLocaleString("fa-IR")
+    } · مصرفی: ${spent.toLocaleString("fa-IR")}\n\n${
+      history.length
+        ? `<b>تراکنش‌های اخیر</b>\n${history.join("\n")}`
+        : "هنوز تراکنش امتیازی نداری."
+    }\n\nهر دعوت معتبر ${
+      Number(loyaltyRules.referral_signup_points).toLocaleString("fa-IR")
+    } امتیاز (معادل ${formatToman(Number(loyaltyRules.referral_signup_points) * 5000)}) پاداش دارد. هنگام خرید می‌توانی از امتیازها برای تخفیف استفاده کنی.`,
+    {
+      inline_keyboard: [
+        [{ text: "🤝 دعوت دوستان", callback_data: "shop:invite" }],
+        [{ text: "🎧 پشتیبانی", callback_data: "shop:support" }],
+        [{ text: "⌂ منوی اصلی", callback_data: "shop:home" }],
+      ],
+    },
+  );
+}
+
+async function showSupportCategories(
+  botToken: string,
+  chatId: number,
+): Promise<void> {
+  await sendMessage(
+    botToken,
+    chatId,
+    "<b>پشتیبانی</b>\nموضوع درخواست را انتخاب کن. پیام، تصویر یا فایل ارسالی فقط برای مدیران پشتیبانی فرستاده می‌شود.",
+    {
+      inline_keyboard: [
+        [{ text: "🛍 خرید اشتراک", callback_data: "support:category:purchase" }],
+        [{ text: "💳 پرداخت", callback_data: "support:category:payment" }],
+        [{ text: "🔑 کد فعال‌سازی", callback_data: "support:category:activation" }],
+        [{ text: "📱 اپلیکیشن", callback_data: "support:category:app" }],
+        [{ text: "⭐ امتیازها", callback_data: "support:category:points" }],
+        [{ text: "سایر موارد", callback_data: "support:category:other" }],
+        [{ text: "📂 درخواست‌های من", callback_data: "shop:support" }],
+        [{ text: "⌂ منوی اصلی", callback_data: "shop:home" }],
+      ],
+    },
+  );
+}
+
+async function openSupportTicket(
+  context: SupabaseContext,
+  botToken: string,
+  telegramId: number,
+  category: string,
+): Promise<void> {
+  if (!(category in supportCategories)) {
+    await sendMessage(botToken, telegramId, "دسته‌بندی پشتیبانی معتبر نیست.", backHomeKeyboard());
+    return;
+  }
+  const { data, error } = await context.supabaseAdmin.rpc(
+    "open_telegram_support_ticket",
+    { p_telegram_id: telegramId, p_category: category },
+  );
+  if (error) {
+    console.error("Support ticket creation failed:", error.message);
+    throw new Error("Could not open support ticket.");
+  }
+  const result = asRecord(data);
+  if (!result || typeof result.ticket_id !== "string" ||
+      typeof result.ticket_number !== "number") {
+    throw new Error("Support ticket creation returned invalid data.");
+  }
+  await sendMessage(
+    botToken,
+    telegramId,
+    result.status === "already_open"
+      ? `درخواست باز <b>#${result.ticket_number}</b> وجود دارد. موضوع: ${
+        escapeHtml(supportCategories[String(result.category)] ?? "پشتیبانی")
+      }.\n${
+        result.ticket_status === "awaiting_admin"
+          ? "پیام قبلی برای مدیر فرستاده شده؛ تا دریافت پاسخ منتظر بمان."
+          : "پیام یا تصویر/فایل موردنظرت را همین‌جا بفرست."
+      }`
+      : `درخواست <b>#${result.ticket_number}</b> برای «${
+        escapeHtml(supportCategories[category])
+      }» ثبت شد.\nحالا پیام، تصویر یا فایل موردنظرت را بفرست.`,
+    supportTicketKeyboard(result.ticket_id),
+  );
+}
+
+async function showSupportTickets(
+  context: SupabaseContext,
+  botToken: string,
+  user: TelegramUser,
+  userId: string,
+): Promise<void> {
+  const { data, error } = await context.supabaseAdmin
+    .from("telegram_support_tickets")
+    .select("id,ticket_number,category,status")
+    .eq("telegram_user_id", userId)
+    .order("updated_at", { ascending: false })
+    .limit(10);
+  if (error) {
+    console.error("Support history lookup failed:", error.message);
+    throw new Error("Could not load support history.");
+  }
+  if (!data?.length) {
+    await showSupportCategories(botToken, user.id);
+    return;
+  }
+  const statusLabel = (status: string) => status === "closed"
+    ? "بسته"
+    : status === "awaiting_admin"
+    ? "در انتظار پاسخ مدیر"
+    : "در انتظار پیام شما";
+  const lines = data.map((ticket) =>
+    `• <b>#${ticket.ticket_number}</b> · ${
+      escapeHtml(supportCategories[ticket.category] ?? "پشتیبانی")
+    } · ${statusLabel(ticket.status)}`
+  );
+  const buttons = data.slice(0, 5).map((ticket) => [{
+    text: `#${ticket.ticket_number} · گفت‌وگو`,
+    callback_data: `support:ticket:${ticket.id}`,
+  }]);
+  buttons.push([{ text: "➕ درخواست جدید", callback_data: "shop:support_new" }]);
+  buttons.push([{ text: "⌂ منوی اصلی", callback_data: "shop:home" }]);
+  await sendMessage(
+    botToken,
+    user.id,
+    `<b>درخواست‌های پشتیبانی تو</b>\n\n${lines.join("\n")}`,
+    { inline_keyboard: buttons },
+  );
+}
+
+async function showSupportTicket(
+  context: SupabaseContext,
+  botToken: string,
+  telegramId: number,
+  userId: string,
+  ticketId: string,
+): Promise<void> {
+  if (!ORDER_ID_PATTERN.test(ticketId)) {
+    await sendMessage(botToken, telegramId, "شناسهٔ درخواست معتبر نیست.", backHomeKeyboard());
+    return;
+  }
+  const { data: ticket, error: ticketError } = await context.supabaseAdmin
+    .from("telegram_support_tickets")
+    .select("id,ticket_number,category,status")
+    .eq("id", ticketId)
+    .eq("telegram_user_id", userId)
+    .maybeSingle();
+  if (ticketError || !ticket) {
+    if (ticketError) console.error("Support ticket lookup failed:", ticketError.message);
+    await sendMessage(botToken, telegramId, "این درخواست پیدا نشد.", backHomeKeyboard());
+    return;
+  }
+  const { data: messages, error } = await context.supabaseAdmin
+    .from("telegram_support_messages")
+    .select("sender_type,body,media_type")
+    .eq("ticket_id", ticketId)
+    .order("created_at", { ascending: false })
+    .limit(10);
+  if (error) {
+    console.error("Support conversation lookup failed:", error.message);
+    throw new Error("Could not load the support conversation.");
+  }
+  const history = (messages ?? []).reverse().map((message) => {
+    const sender = message.sender_type === "admin" ? "پشتیبانی" : "شما";
+    const body = typeof message.body === "string" ? escapeHtml(message.body) : "";
+    const media = message.media_type === "photo" ? " [تصویر]" : message.media_type === "document" ? " [فایل]" : "";
+    return `• <b>${sender}:</b> ${body}${media}`;
+  });
+  const status = ticket.status === "closed"
+    ? "بسته"
+    : ticket.status === "awaiting_admin"
+    ? "در انتظار پاسخ مدیر"
+    : "در انتظار پیام شما";
+  await sendMessage(
+    botToken,
+    telegramId,
+    `<b>درخواست #${ticket.ticket_number}</b> · ${
+      escapeHtml(supportCategories[ticket.category] ?? "پشتیبانی")
+    }\nوضعیت: ${status}\n\n${
+      history.length ? history.join("\n") : "هنوز پیامی در این درخواست ثبت نشده است."
+    }\n\n${
+      ticket.status === "awaiting_customer"
+        ? "برای ادامهٔ گفت‌وگو، پیام یا تصویر/فایل را همین‌جا بفرست."
+        : ""
+    }`,
+    supportTicketKeyboard(ticket.id),
+  );
+}
+
+async function notifyAdminsOfSupportMessage(
+  context: SupabaseContext,
+  botToken: string,
+  ticketId: string,
+  body: string | null,
+  mediaFileId: string | null,
+  mediaType: "photo" | "document" | null,
+): Promise<void> {
+  const { data: ticket, error: ticketError } = await context.supabaseAdmin
+    .from("telegram_support_tickets")
+    .select("ticket_number,category,telegram_user_id")
+    .eq("id", ticketId)
+    .maybeSingle();
+  if (ticketError || !ticket) {
+    console.error("Support notification ticket lookup failed:", ticketError?.message);
+    throw new Error("Could not load support ticket notification.");
+  }
+  const [{ data: customer, error: userError }, admins] = await Promise.all([
+    context.supabaseAdmin
+      .from("telegram_users")
+      .select("telegram_id,first_name,username")
+      .eq("id", String(ticket.telegram_user_id))
+      .maybeSingle(),
+    loadActiveAdmins(context),
+  ]);
+  if (userError || !customer || admins.length === 0) {
+    console.error("Support notification recipient lookup failed:", userError?.message);
+    throw new Error("Could not load support notification recipients.");
+  }
+  const customerInfo = [
+    typeof customer.first_name === "string" ? customer.first_name : "",
+    typeof customer.username === "string" ? `@${customer.username}` : "",
+  ].filter(Boolean).map(escapeHtml).join(" · ") || "بدون نام";
+  const details =
+    `🎧 <b>پیام پشتیبانی جدید</b>\nدرخواست: <b>#${ticket.ticket_number}</b>\nموضوع: ${
+      escapeHtml(supportCategories[String(ticket.category)] ?? "پشتیبانی")
+    }\nکاربر: ${customerInfo}\nشناسه: <code>${customer.telegram_id}</code>\n\n${
+      escapeHtml(body ?? (mediaType === "photo" ? "تصویر پیوست شد." : "فایل پیوست شد."))
+    }`;
+  const keyboard: InlineKeyboard = {
+    inline_keyboard: [[{
+      text: "بازکردن پنل پشتیبانی",
+      url: "https://alikakaii194-rgb.github.io/Aksesha-bede/?admin=1",
+    }]],
+  };
+  const deliver = async (adminId: number) => {
+    if (mediaFileId && mediaType === "photo") {
+      await telegramRequest(botToken, "sendPhoto", { chat_id: adminId, photo: mediaFileId });
+    } else if (mediaFileId && mediaType === "document") {
+      await telegramRequest(botToken, "sendDocument", {
+        chat_id: adminId,
+        document: mediaFileId,
+      });
+    }
+    await sendMessage(botToken, adminId, details, keyboard);
+  };
+  const results = await Promise.allSettled(admins.map(deliver));
+  if (results.some((result) => result.status === "rejected")) {
+    console.error("One or more support notifications failed.");
+    throw new Error("Could not notify support admins.");
+  }
+}
+
+async function handleSupportMessage(
+  context: SupabaseContext,
+  botToken: string,
+  user: TelegramUser,
+  userId: string,
+  message: TelegramMessage,
+  updateId: number,
+): Promise<boolean> {
+  const { data: ticket, error } = await context.supabaseAdmin
+    .from("telegram_support_tickets")
+    .select("id,ticket_number,status")
+    .eq("telegram_user_id", userId)
+    .neq("status", "closed")
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) {
+    console.error("Open support ticket lookup failed:", error.message);
+    throw new Error("Could not load open support ticket.");
+  }
+  if (!ticket) return false;
+  const mediaFileId = message.photo?.at(-1)?.file_id ??
+    message.document?.file_id ?? null;
+  const body = message.text?.trim() || message.caption?.trim() || null;
+  const mediaType: "photo" | "document" | null = message.photo?.length
+    ? "photo"
+    : message.document
+    ? "document"
+    : null;
+  const { data: result, error: submitError } = await context.supabaseAdmin.rpc(
+    "add_telegram_support_message",
+    {
+      p_telegram_id: user.id,
+      p_ticket_id: ticket.id,
+      p_body: body,
+      p_media_file_id: mediaFileId,
+      p_media_type: mediaType,
+      p_source_update_id: updateId,
+    },
+  );
+  if (submitError) {
+    console.error("Support message submission failed:", submitError.message);
+    throw new Error("Could not submit support message.");
+  }
+  if (result === "invalid_message") {
+    await sendMessage(
+      botToken,
+      user.id,
+      "پیام باید متن، تصویر یا فایل باشد. متن حداکثر ۴۰۰۰ نویسه است.",
+      supportTicketKeyboard(ticket.id),
+    );
+    return true;
+  }
+  if (result === "submitted" || result === "already_submitted") {
+    const { data: savedMessage, error: savedMessageError } = await context.supabaseAdmin
+      .from("telegram_support_messages")
+      .select("body,media_file_id,media_type,admins_notified_at")
+      .eq("source_update_id", updateId)
+      .eq("ticket_id", ticket.id)
+      .maybeSingle();
+    if (savedMessageError || !savedMessage) {
+      console.error("Support message retry lookup failed:", savedMessageError?.message);
+      throw new Error("Could not reload support message.");
+    }
+    if (!savedMessage.admins_notified_at) {
+      await notifyAdminsOfSupportMessage(
+        context,
+        botToken,
+        ticket.id,
+        savedMessage.body,
+        savedMessage.media_file_id,
+        savedMessage.media_type,
+      );
+      const { error: notificationError } = await context.supabaseAdmin
+        .from("telegram_support_messages")
+        .update({ admins_notified_at: new Date().toISOString() })
+        .eq("source_update_id", updateId)
+        .eq("ticket_id", ticket.id);
+      if (notificationError) {
+        console.error("Support notification status update failed:", notificationError.message);
+        throw new Error("Could not record support notification.");
+      }
+    }
+    if (result === "submitted") {
+      await sendMessage(
+        botToken,
+        user.id,
+        `پیام درخواست #${ticket.ticket_number} برای پشتیبانی ارسال شد.`,
+        supportTicketKeyboard(ticket.id),
+      );
+    }
+  } else if (result === "awaiting_admin") {
+    await sendMessage(
+      botToken,
+      user.id,
+      `درخواست #${ticket.ticket_number} در انتظار پاسخ مدیر است. برای موضوع دیگری ابتدا این درخواست را ببند.`,
+      supportTicketKeyboard(ticket.id),
+    );
+  } else {
+    await sendMessage(botToken, user.id, "پیام ثبت نشد؛ وضعیت درخواست را بررسی کن.");
+  }
+  return true;
+}
+
+async function closeSupportTicket(
+  context: SupabaseContext,
+  botToken: string,
+  telegramId: number,
+  ticketId: string,
+): Promise<void> {
+  if (!ORDER_ID_PATTERN.test(ticketId)) {
+    await sendMessage(botToken, telegramId, "شناسهٔ درخواست معتبر نیست.", backHomeKeyboard());
+    return;
+  }
+  const { data, error } = await context.supabaseAdmin.rpc(
+    "close_telegram_support_ticket",
+    { p_ticket_id: ticketId, p_customer_telegram_id: telegramId },
+  );
+  if (error) {
+    console.error("Support ticket close failed:", error.message);
+    throw new Error("Could not close support ticket.");
+  }
+  await sendMessage(
+    botToken,
+    telegramId,
+    data === "closed" || data === "already_closed"
+      ? "درخواست پشتیبانی بسته شد."
+      : "درخواست پیدا نشد یا قابل بستن نیست.",
+    mainMenuKeyboard(),
   );
 }
 
@@ -1540,12 +2155,14 @@ function parseCallbackAction(data: string): {
 } {
   if (
     data === "shop:home" || data === "shop:plans" || data === "shop:orders" ||
-    data === "shop:invite" || data === "shop:guide" || data === "edit:start"
+    data === "shop:invite" || data === "shop:points" ||
+    data === "shop:support" || data === "shop:support_new" ||
+    data === "shop:guide" || data === "edit:start"
   ) {
     return { action: data };
   }
   const match =
-    /^(shop:plan|shop:buy|order:cancel|payment:approve|payment:reject|edit:cancel):([A-Za-z0-9_-]{1,64})$/
+    /^(shop:plan|shop:buy|shop:buy_points|order:cancel|payment:approve|payment:reject|edit:cancel|support:category|support:ticket|support:close):([A-Za-z0-9_-]{1,64})$/
       .exec(data);
   if (match) {
     return { action: match[1], value: match[2] };
@@ -1573,10 +2190,15 @@ async function isActiveAdmin(
 async function loadOrderRecipient(
   context: SupabaseContext,
   orderId: string,
-): Promise<{ telegramId: number; orderNumber: number } | null> {
+): Promise<{
+  telegramId: number;
+  orderNumber: number;
+  amountToman: number;
+  pointsUsed: number;
+} | null> {
   const { data: orderData, error: orderError } = await context.supabaseAdmin
     .from("telegram_orders")
-    .select("telegram_user_id,order_number")
+    .select("telegram_user_id,order_number,amount_toman,points_used")
     .eq("id", orderId)
     .maybeSingle();
   if (orderError || !orderData) {
@@ -1585,7 +2207,9 @@ async function loadOrderRecipient(
   }
   if (
     typeof orderData.telegram_user_id !== "string" ||
-    typeof orderData.order_number !== "number"
+    typeof orderData.order_number !== "number" ||
+    typeof orderData.amount_toman !== "number" ||
+    typeof orderData.points_used !== "number"
   ) {
     throw new Error("Order recipient data is invalid.");
   }
@@ -1604,6 +2228,8 @@ async function loadOrderRecipient(
   return {
     telegramId: userData.telegram_id,
     orderNumber: orderData.order_number,
+    amountToman: orderData.amount_toman,
+    pointsUsed: orderData.points_used,
   };
 }
 
@@ -1627,6 +2253,7 @@ async function deliverOrderCode(
   if (!recipient) {
     throw new Error("Order recipient was not found.");
   }
+  const isPointsOrder = recipient.amountToman === 0 && recipient.pointsUsed > 0;
   const newCode = generateActivationCode();
   const encrypted = await encryptActivationCode(
     newCode,
@@ -1679,10 +2306,13 @@ async function deliverOrderCode(
     orderId,
     encodedKey,
   );
+  const pointsSpentMessage = isPointsOrder
+    ? `\n\n⭐ ${recipient.pointsUsed.toLocaleString("fa-IR")} امتیاز از موجودی‌ات کم شد.`
+    : "";
   await sendMessage(
     botToken,
     recipient.telegramId,
-    `✅ پرداخت سفارش <b>#${recipient.orderNumber}</b> تأیید شد.\n\nکد فعال‌سازی تو:\n<code>${code}</code>\n\nکد را در اپ «عکسش بده» وارد کن. این کد فقط یک‌بار قابل استفاده است و پس از تحویل، دوباره از ربات قابل بازیابی نیست.`,
+    `${isPointsOrder ? "🎉 سفارش با امتیازها تکمیل شد." : "✅ پرداخت سفارش تأیید شد."} <b>#${recipient.orderNumber}</b>${pointsSpentMessage}\n\nکد فعال‌سازی تو:\n<code>${code}</code>\n\nکد را در اپ «عکسش بده» وارد کن. این کد فقط یک‌بار قابل استفاده است و پس از تحویل، دوباره از ربات قابل بازیابی نیست.`,
   );
 
   const { data: delivered, error: deliveryError } = await context.supabaseAdmin
@@ -1700,7 +2330,9 @@ async function deliverOrderCode(
   await sendMessage(
     botToken,
     adminId,
-    `پرداخت سفارش #${recipient.orderNumber} تأیید شد و کد به مشتری ارسال شد.`,
+    isPointsOrder
+      ? `سفارش امتیازی #${recipient.orderNumber} تکمیل شد و کد به مشتری ارسال شد.`
+      : `پرداخت سفارش #${recipient.orderNumber} تأیید شد و کد به مشتری ارسال شد.`,
   );
 }
 
@@ -1845,6 +2477,43 @@ async function handleCallbackQuery(
     case "shop:invite":
       await showReferral(context, botToken, callback.from);
       return;
+    case "shop:points":
+      await showPoints(context, botToken, callback.from, userRecord.id);
+      return;
+    case "shop:support":
+    case "shop:support_new":
+      await showSupportTickets(
+        context,
+        botToken,
+        callback.from,
+        userRecord.id,
+      );
+      return;
+    case "support:category":
+      await openSupportTicket(
+        context,
+        botToken,
+        callback.from.id,
+        action.value ?? "",
+      );
+      return;
+    case "support:ticket":
+      await showSupportTicket(
+        context,
+        botToken,
+        callback.from.id,
+        userRecord.id,
+        action.value ?? "",
+      );
+      return;
+    case "support:close":
+      await closeSupportTicket(
+        context,
+        botToken,
+        callback.from.id,
+        action.value ?? "",
+      );
+      return;
     case "shop:guide":
       await showGuide(botToken, callback.from.id);
       return;
@@ -1861,15 +2530,18 @@ async function handleCallbackQuery(
         context,
         botToken,
         callback.from.id,
+        userRecord.id,
         action.value ?? "",
       );
       return;
     case "shop:buy":
+    case "shop:buy_points":
       await startOrder(
         context,
         botToken,
         callback.from,
         action.value ?? "",
+        action.action === "shop:buy_points",
       );
       return;
     case "order:cancel":
@@ -1913,6 +2585,7 @@ async function handleMessage(
   context: SupabaseContext,
   botToken: string,
   message: TelegramMessage,
+  updateId: number,
 ): Promise<void> {
   if (
     message.chat.type !== "private" ||
@@ -1956,6 +2629,14 @@ async function handleMessage(
       }
       if (payload === "invite") {
         await showReferral(context, botToken, message.from);
+        return;
+      }
+      if (payload === "points") {
+        await showPoints(context, botToken, message.from, userRecord.id);
+        return;
+      }
+      if (payload === "support") {
+        await showSupportTickets(context, botToken, message.from, userRecord.id);
         return;
       }
       if (payload === "guide") {
@@ -2003,6 +2684,14 @@ async function handleMessage(
       await showOrders(context, botToken, message.from);
       return;
     }
+    if (commandName === "points") {
+      await showPoints(context, botToken, message.from, userRecord.id);
+      return;
+    }
+    if (commandName === "support") {
+      await showSupportCategories(botToken, message.chat.id);
+      return;
+    }
     if (commandName === "edit") {
       await startPhotoEditRequest(
         context,
@@ -2025,6 +2714,19 @@ async function handleMessage(
       }
       return;
     }
+  }
+
+  if (
+    await handleSupportMessage(
+      context,
+      botToken,
+      message.from,
+      userRecord.id,
+      message,
+      updateId,
+    )
+  ) {
+    return;
   }
 
   if (
@@ -2060,7 +2762,7 @@ async function handleTelegramUpdate(
   }
   const message = parseTelegramMessage(update.message);
   if (message) {
-    await handleMessage(context, botToken, message);
+    await handleMessage(context, botToken, message, update.update_id);
   }
 }
 

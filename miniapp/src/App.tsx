@@ -73,11 +73,10 @@ const shortcuts = [
   { icon: Camera, title: 'ویرایش تک‌عکس', note: 'اعلام هزینه برای عکس', tone: 'pink', route: 'edit' },
   { icon: Gift, title: 'هدیه و امتیاز', note: 'باشگاه مشتریان', tone: 'gold', route: 'club' },
   { icon: Users, title: 'دعوت دوستان', note: 'لینک اختصاصی دعوت', tone: 'violet', route: 'invite' },
-  { icon: CircleHelp, title: 'پشتیبانی', note: 'راهنمای خرید و کد', tone: 'blue', route: 'guide' },
+  { icon: CircleHelp, title: 'پشتیبانی', note: 'ثبت و پیگیری درخواست', tone: 'blue', route: 'support' },
 ]
 
 function App() {
-  const [notice, setNotice] = useState(false)
   const [activePhoto, setActivePhoto] = useState<number | null>(null)
 
   useEffect(() => {
@@ -117,11 +116,7 @@ function App() {
 
   const selectShortcut = (destination: string) => {
     window.Telegram?.WebApp?.HapticFeedback?.impactOccurred('light')
-    if (destination === 'club') {
-      setNotice(true)
-      return
-    }
-    openBot(destination)
+    openBot(destination === 'club' ? 'points' : destination)
   }
 
   if (new URLSearchParams(window.location.search).get('admin') === '1') {
@@ -306,32 +301,6 @@ function App() {
         <div className="footer-logo"><Camera size={17} /> عکسش بده</div>
         <span>ساخته‌شده برای لحظه‌های خاص تو</span>
       </footer>
-
-      {notice && (
-        <div className="notice-backdrop" role="presentation" onClick={() => setNotice(false)}>
-          <section
-            className="notice-sheet"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="notice-title"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="sheet-handle" />
-            <div className="sheet-icon"><Sparkles size={22} /></div>
-            <h2 id="notice-title">این بخش در حال آماده‌سازی است</h2>
-            <p>
-              بخش امتیازها هنوز فعال نشده است. برای خرید اشتراک، پیگیری سفارش یا
-              دیدن لینک دعوت، از گزینه‌های دیگر استفاده کن.
-            </p>
-            <button className="primary-button sheet-button" type="button" onClick={() => openBot('plans')}>
-              دیدن پلن‌ها در ربات <ArrowUpLeft size={17} />
-            </button>
-            <button className="dismiss-button" type="button" onClick={() => setNotice(false)}>
-              بستن
-            </button>
-          </section>
-        </div>
-      )}
 
       {activePhoto !== null && (
         <div className="photo-viewer-backdrop" role="presentation" onClick={() => setActivePhoto(null)}>
